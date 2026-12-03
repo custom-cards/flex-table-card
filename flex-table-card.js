@@ -1,7 +1,7 @@
 "use strict";
 
 // VERSION info
-var VERSION = "1.5.0";
+var VERSION = "1.6.0";
 
 // typical [[1,2,3], [6,7,8]] to [[1, 6], [2, 7], [3, 8]] converter
 var transpose = m => m[0].map((x, i) => m.map(x => x[i]));
@@ -48,6 +48,85 @@ function compareVersion(vers1, vers2) {
     // if this point is reached, return 0 (equal) if lengths are equal, otherwise the one with
     // more minor version numbers is considered 'newer'
     return (vers1.length == vers2.length) ? 0 : (vers1.length < vers2.length ? -1 : 1);
+}
+
+
+const getRegEx = (pats, invert=false) => {
+    // compile and convert wildcardish-regex to real RegExp
+    const real_pats = pats.map((pat) => pat.replace(/\*/g, '.*'));
+    const merged = real_pats.map((pat) => `(${pat})`).join("|");
+    if (invert)
+        return new RegExp(`^(?:(?!${merged}).)*$`, 'gi');
+    else
+        return new RegExp(`^${merged}$`, 'gi');
+}
+
+const extractObjectId = entityId => entityId.substring(entityId.indexOf(".") + 1);
+
+const computeFriendlyName = ({attributes, name, entity_id}) => attributes.friendly_name ?? name ?? attributes.name ?? entity_id;
+
+const computeDeviceId = (entity, hass) => hass.entities[entity.entity_id]?.device_id;
+const findSiblingEntity = (deviceId, hass, predicate) => {
+    const sibling = Object.values(hass.entities).find(entity => entity.device_id === deviceId && predicate(entity));
+    return sibling?.entity_id && hass.states[sibling.entity_id];
+}
+
+const getAltEntity = ({col, entity, hass}) => {
+    let result = entity;
+    if ("alt_entity" in col) {
+        const entity_id = entity.entity_id;
+        const object_id = extractObjectId(entity_id);
+
+        const byId = (id) => hass.states[id] || null;
+
+        const siblingWithName = (name) => {
+            const regex = getRegEx([name]);
+            const deviceId = computeDeviceId(entity, hass);
+            if (!deviceId) {
+                return;
+            }
+            return findSiblingEntity(deviceId, hass, (sibling) => {
+                return sibling.name && regex.test(sibling.name);
+            });
+        };
+
+        const siblingWithId = (name) => {
+            const regex = getRegEx([name]);
+            const deviceId = computeDeviceId(entity, hass);
+            if (!deviceId) {
+                return;
+            }
+            return findSiblingEntity(deviceId, hass, (sibling) => {
+                return sibling.entity_id && regex.test(sibling.entity_id);
+            });
+        };
+
+        result = byId(col.alt_entity) || eval(col.alt_entity);
+
+        if (typeof result === "string") {
+            result = byId(result);
+        }
+
+        if (!result) {
+            console.log(`Could not resolve ${col.alt_entity} for ${entity.entity_id}`);
+        }
+    }
+    return result;
+}
+
+const findExtraEntities = (rawEntities, config, hass) => {
+    const extras = [];
+    config.columns
+      .filter(col => 'alt_entity' in col)
+      .forEach(col => {
+          rawEntities.forEach(entity => {
+              const alt = getAltEntity({col, entity, hass});
+              if (alt) {
+                  extras.push(alt);
+              }
+          })
+      });
+    return extras;
 }
 
 class CellFormatters {
@@ -318,7 +397,6 @@ class DataRow {
         //this.colspan = null;
     }
 
-
     get_raw_data(col_cfgs, config, hass) {
         this.raw_data = col_cfgs.map((col) => {
 
@@ -361,90 +439,92 @@ class DataRow {
 
             /* fill each result for 'col_[type,key]' pair into 'raw_content' */
             var raw_content = new Array();
+            const entity = getAltEntity({
+                col,
+                entity: this.entity,
+                hass
+            });
+
+            if (!entity) {
+                return 'n/a';
+            }
+
             for (let item of col_getter) {
                 let col_type = item[0];
                 let col_key = item[1];
 
                 // newest stuff, automatically dispatch to correct data source
-                if (col_type == "auto") {
+                if (col_type === "auto") {
                     if (col_key === "name") {
-                        // "smart" name determination
-                        if ("friendly_name" in this.entity.attributes)
-                            raw_content.push(this.entity.attributes.friendly_name);
-                        else if ("name" in this.entity)
-                            raw_content.push(this.entity.name);
-                        else if ("name" in this.entity.attributes)
-                            raw_content.push(this.entity.attributes.name);
-                        else
-                            raw_content.push(this.entity.entity_id);
+                        raw_content.push(computeFriendlyName(entity));
                     } else if (col_key === "object_id") {
                         // return Object ID ('entity_id' after 1st dot)
-                        raw_content.push(this.entity.entity_id.split(".").slice(1).join("."));
-                    } else if (col_key === "_state" && "state" in this.entity.attributes) {
+                        raw_content.push(extractObjectId(entity.entity_id));
+                    } else if (col_key === "_state" && "state" in entity.attributes) {
                         // '_state' denotes 'attributes.state'
-                        raw_content.push(this.entity.attributes.state);
-                    } else if (col_key === "_name" && "name" in this.entity.attributes) {
+                        raw_content.push(entity.attributes.state);
+                    } else if (col_key === "_name" && "name" in entity.attributes) {
                         // '_name' denotes 'attributes.name'
-                        raw_content.push(this.entity.attributes.name);
+                        raw_content.push(entity.attributes.name);
                     } else if (col_key === "icon") {
                         // 'icon' will show the entity's default icon
-                        let _icon = this.entity.attributes.icon;
+                        let _icon = entity.attributes.icon;
                         raw_content.push(`<ha-icon id="icon" icon="${_icon}"></ha-icon>`);
                     } else if (col_key === "state" && config.auto_format && !col.no_auto_format) {
                         // format entity state
-                        raw_content.push(hass.formatEntityState(this.entity));
-                    } else if (col_key in this.entity) {
+                        raw_content.push(hass.formatEntityState(entity));
+                    } else if (col_key in entity) {
                         // easy direct member of entity, unformatted
-                        raw_content.push(this.entity[col_key]);
-                    } else if (col_key in this.entity.attributes) {
+                        raw_content.push(entity[col_key]);
+                    } else if (col_key in entity.attributes) {
                         // finally fall back to '.attributes' member
                         if (config.auto_format && !col.no_auto_format) {
-                            raw_content.push(hass.formatEntityAttributeValue(this.entity, col_key));
+                            raw_content.push(hass.formatEntityAttributeValue(entity, col_key));
                         }
                         else {
-                            raw_content.push(this.entity.attributes[col_key]);
+                            raw_content.push(entity.attributes[col_key]);
                         }
                     } else if (col_key === "area") {
                         // 'area' will show the entity's or its device's assigned area, if any
-                        raw_content.push(this._get_area_name(this.entity.entity_id, hass));
+                        raw_content.push(this._get_area_name(entity.entity_id, hass));
                     } else if (col_key === "floor") {
                         // 'floor' will show the entity's area's floor, if any
-                        raw_content.push(this._get_floor_name(this.entity.entity_id, hass));
+                        raw_content.push(this._get_floor_name(entity.entity_id, hass));
                     } else if (col_key === "device") {
                         // 'device' will show the entity's device name, if any
-                        raw_content.push(this._get_device_name(this.entity.entity_id, hass));
+                        raw_content.push(this._get_device_name(entity.entity_id, hass));
                     } else if (col_key === "device_configuration_url") {
                         // 'device_configuration_url' will show the entity's device configuration URL, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "configuration_url"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "configuration_url"));
                     } else if (col_key === "device_connections") {
                         // 'device_connections' will show the entity's device connections, if any
-                        let _dc = this._get_device_value(this.entity.entity_id, hass, "connections");
+                        let _dc = this._get_device_value(entity.entity_id, hass, "connections");
                         raw_content.push(Array.isArray(_dc) ? JSON.stringify(_dc) : _dc);
                     } else if (col_key === "device_hw_version") {
                         // 'device_hw_version' will show the entity's device hardware version, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "hw_version"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "hw_version"));
                     } else if (col_key === "device_identifiers") {
                         // 'device_identifiers' will show the entity's device identifiers, if any
-                        let _di = this._get_device_value(this.entity.entity_id, hass, "identifiers");
+                        let _di = this._get_device_value(entity.entity_id, hass, "identifiers");
                         raw_content.push(Array.isArray(_di) ? JSON.stringify(_di) : _di);
                     } else if (col_key === "device_manufacturer") {
                         // 'device_manufacturer' will show the entity's device manufacturer, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "manufacturer"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "manufacturer"));
                     } else if (col_key === "device_model") {
                         // 'device_model' will show the entity's device model, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "model"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "model"));
                     } else if (col_key === "device_serial_number") {
                         // 'device_serial_number' will show the entity's device serial number, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "serial_number"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "serial_number"));
                     } else if (col_key === "device_sw_version") {
                         // 'device_sw_version' will show the entity's device software version, if any
-                        raw_content.push(this._get_device_value(this.entity.entity_id, hass, "sw_version"));
+                        raw_content.push(this._get_device_value(entity.entity_id, hass, "sw_version"));
                     } else if (col_key === "device_via_device") {
                         // 'device_via_device' will show the entity's device via name, if any
-                        raw_content.push(this._get_device_via(this.entity.entity_id, hass));
+                        raw_content.push(this._get_device_via(entity.entity_id, hass));
                     } else if (col_key === "platform") {
                         // 'platform' will show the entity's platform (domain), if any
-                        raw_content.push(this._get_platform(this.entity.entity_id, hass));
+                        raw_content.push(this._get_platform(entity.entity_id, hass));
                     } else {
                         // no matching data found, complain:
                         //raw_content.push("[[ no match ]]");
@@ -463,7 +543,7 @@ class DataRow {
                             //  then null will be used as the value.
                             // Works for arrays as well as single values.
                             let objs = col_key.split('.');
-                            let struct = this.entity.attributes;
+                            let struct = entity.attributes;
                             let values = [];
                             if (struct) {
                                 for (let idx = 0; struct && idx < objs.length; idx++) {
@@ -498,32 +578,32 @@ class DataRow {
                 //
                 // collect the "raw" data from the requested source(s)
                 } else if(col_type == "attr") {
-                    raw_content.push(((col_key in this.entity.attributes) ?
-                        this.entity.attributes[col_key] : null));
+                    raw_content.push(((col_key in entity.attributes) ?
+                        entity.attributes[col_key] : null));
 
                 } else if (col_type == "prop") {
                     // 'object_id' and 'name' not working -> make them work:
                     if (col_key == "object_id") {
-                        raw_content.push(this.entity.entity_id.split(".").slice(1).join("."));
+                        raw_content.push(entity.entity_id.split(".").slice(1).join("."));
 
                     // 'name' automagically resolves to most verbose name
                     } else if (col_key == "name") {
-                        if ("friendly_name" in this.entity.attributes)
-                            raw_content.push(this.entity.attributes.friendly_name);
-                        else if ("name" in this.entity)
-                            raw_content.push(this.entity.name);
-                        else if ("name" in this.entity.attributes)
-                            raw_content.push(this.entity.attributes.name);
+                        if ("friendly_name" in entity.attributes)
+                            raw_content.push(entity.attributes.friendly_name);
+                        else if ("name" in entity)
+                            raw_content.push(entity.name);
+                        else if ("name" in entity.attributes)
+                            raw_content.push(entity.attributes.name);
                         else
-                            raw_content.push(this.entity.entity_id);
+                            raw_content.push(entity.entity_id);
 
                     // other state properties seem to work as expected... (no multiples allowed!)
                     } else
-                        raw_content.push((col_key in this.entity) ? this.entity[col_key] : null);
+                        raw_content.push((col_key in entity) ? entity[col_key] : null);
 
                 } else if (col_type == "attr_as_list") {
                     this.has_multiple = true;
-                    raw_content.push(this.entity.attributes[col_key]);
+                    raw_content.push(entity.attributes[col_key]);
                 //
                 ////////// ... REMOVAL UNTIL THIS POINT HERE (DUE TO DEPRECATION)
 
@@ -706,16 +786,6 @@ class FlexTableCard extends HTMLElement {
     #old_rowcount = 0;
     #last_config = null;
 
-    _getRegEx(pats, invert=false) {
-        // compile and convert wildcardish-regex to real RegExp
-        const real_pats = pats.map((pat) => pat.replace(/\*/g, '.*'));
-        const merged = real_pats.map((pat) => `(${pat})`).join("|");
-        if (invert)
-            return new RegExp(`^(?:(?!${merged}).)*$`, 'gi');
-        else
-            return new RegExp(`^${merged}$`, 'gi');
-    }
-
     _getEntities(hass, entities, incl, excl) {
         const format_entities = (e) => {
             if(!e) return null;
@@ -730,7 +800,7 @@ class FlexTableCard extends HTMLElement {
         }
 
         // apply inclusion regex
-        const incl_re = listify(incl).map(pat => this._getRegEx([pat]));
+        const incl_re = listify(incl).map(pat => getRegEx([pat]));
         // make sure to respect the incl-implied order: no (incl-)regex-stiching, collect
         // results for each include and finally reduce to a single list of state-keys
         let keys = incl_re.map((regex) =>
@@ -738,7 +808,7 @@ class FlexTableCard extends HTMLElement {
                 reduce((out, item) => out.concat(item), []);
         if (excl) {
             // apply exclusion, if applicable (here order is not affecting the output(s))
-            const excl_re = this._getRegEx(listify(excl), true);
+            const excl_re = getRegEx(listify(excl), true);
             keys = keys.filter(e_id => e_id.match(excl_re));
         }
         return keys.map(key => hass.states[key]);
@@ -1054,38 +1124,58 @@ class FlexTableCard extends HTMLElement {
         }
 
         // Define handlers for cell actions.
-        function _handle_more_info(obj, action_type, elem, row, col) {
+        const _handle_more_info = (obj, action_type, elem, row, col, colConfig) => {
             const actionConfig = {
                 [action_type]: {
                     action: "more-info",
-                    entity: getRefs(col[action_type].entity, row.data, elem.cells) || row.entity.entity_id,
+                    entity: getRefs(col[action_type].entity, row.data, elem.cells) || getAltEntity(
+                      {
+                          entity: row.entity,
+                          col: colConfig,
+                          hass: this._hass
+                      }
+                    )?.entity_id || row.entity.entity_id,
                     confirmation: getRefs(col[action_type].confirmation, row.data, elem.cells)
                 },
             };
 
+            console.log('firing event ', col)
+
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_toggle(obj, action_type, elem, row, col) {
+        const _handle_toggle = (obj, action_type, elem, row, col, colConfig) => {
             const actionConfig = {
                 [action_type]: {
                     action: "toggle",
                     confirmation: getRefs(col[action_type].confirmation, row.data, elem.cells)
                 },
-                entity: getRefs(col[action_type].entity, row.data, elem.cells) || row.entity.entity_id
+                entity: getRefs(col[action_type].entity, row.data, elem.cells) || getAltEntity(
+                  {
+                      entity: row.entity,
+                      col: colConfig,
+                      hass: this._hass
+                  }
+                )?.entity_id || row.entity.entity_id
             };
 
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_perform_action(obj, action_type, elem, row, col) {
+        const _handle_perform_action = (obj, action_type, elem, row, col, colConfig) => {
             const actionConfig = {
                 [action_type]: {
                     action: "perform-action",
                     perform_action: col[action_type].perform_action,
                     data: getRefs(col[action_type].data, row.data, elem.cells),
                     target: getRefs(col[action_type].target, row.data, elem.cells) ||
-                        { entity_id: row.entity.entity_id },
+                        { entity_id: getAltEntity(
+                              {
+                                  entity: row.entity,
+                                  col: colConfig,
+                                  hass: this._hass
+                              }
+                            )?.entity_id || row.entity.entity_id },
                     confirmation: getRefs(col[action_type].confirmation, row.data, elem.cells)
                 },
             };
@@ -1093,7 +1183,7 @@ class FlexTableCard extends HTMLElement {
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_navigate(obj, action_type, elem, row, col) {
+        const _handle_navigate = (obj, action_type, elem, row, col) => {
             const actionConfig = {
                 [action_type]: {
                     action: "navigate",
@@ -1107,7 +1197,7 @@ class FlexTableCard extends HTMLElement {
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_url(obj, action_type, elem, row, col) {
+        const _handle_url = (obj, action_type, elem, row, col) => {
             const actionConfig = {
                 [action_type]: {
                     action: "url",
@@ -1121,7 +1211,7 @@ class FlexTableCard extends HTMLElement {
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_assist(obj, action_type, elem, row, col) {
+        const _handle_assist = (obj, action_type, elem, row, col) => {
             const actionConfig = {
                 [action_type]: {
                     action: "assist",
@@ -1134,14 +1224,15 @@ class FlexTableCard extends HTMLElement {
             _fireEvent(obj, action_type, actionConfig);
         }
 
-        function _handle_fire_dom_event(obj, action_type, elem, row, col) {
+        const _handle_fire_dom_event = (obj, action_type, elem, row, col) => {
             const actionConfig = {
                 [action_type]: getRefs(col[action_type], row.data, elem.cells)
             };
 
             _fireEvent(obj, action_type, actionConfig);
         }
-        function _handle_action(obj, action_type, elem, row, col) {
+
+        const _handle_action = (obj, action_type, elem, row, col, colConfig) => {
             let action;
             switch (action_type) {
                 case "tap_action":
@@ -1159,28 +1250,28 @@ class FlexTableCard extends HTMLElement {
 
             switch (action["action"]) {
                 case "more-info":
-                    _handle_more_info(obj, action_type, elem, row, col);
+                    _handle_more_info(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "toggle":
-                    _handle_toggle(obj, action_type, elem, row, col);
+                    _handle_toggle(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "perform-action":
-                    _handle_perform_action(obj, action_type, elem, row, col);
+                    _handle_perform_action(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "navigate":
-                    _handle_navigate(obj, action_type, elem, row, col);
+                    _handle_navigate(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "url":
-                    _handle_url(obj, action_type, elem, row, col);
+                    _handle_url(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "assist":
-                    _handle_assist(obj, action_type, elem, row, col);
+                    _handle_assist(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "fire-dom-event":
-                    _handle_fire_dom_event(obj, action_type, elem, row, col);
+                    _handle_fire_dom_event(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "edit":
-                    _handle_edit(obj, action_type, elem, row, col);
+                    _handle_edit(obj, action_type, elem, row, col, colConfig);
                     break;
                 case "none":
                     break;
@@ -1207,7 +1298,8 @@ class FlexTableCard extends HTMLElement {
             }
 
             // Setup any actionable columns
-            row.data.forEach((col) => {
+            row.data.forEach((col, rawColIdx) => {
+                const colConfig = this._config.columns[rawColIdx];
                 if (!col.hide) {
                     colindex++;
                     let cell = elem.cells[colindex];
@@ -1223,7 +1315,7 @@ class FlexTableCard extends HTMLElement {
                                 // Set timer to perform action after waiting for possible double click
                                 clickTimer = setTimeout(() => {
                                     _do_ripple(this);
-                                    _handle_action(this, "tap_action", elem, row, col);
+                                    _handle_action(this, "tap_action", elem, row, col, colConfig);
                                     clickTimer = 0;
                                 }, clickWait);
                             }
@@ -1461,6 +1553,7 @@ class FlexTableCard extends HTMLElement {
         }
     }
     set hass(hass) {
+        this._hass = hass;
         const config = this._config;
         const root = this.shadowRoot;
 
@@ -1481,10 +1574,9 @@ class FlexTableCard extends HTMLElement {
         // Check for changes requiring a table refresh.
         // Return if no changes detected.
         let rowcount = entities.length;
-        if (rowcount == this.#old_rowcount) {
-            let last_updated_arr = entities.map(a => a.last_updated);
-            let max = last_updated_arr.sort().slice(-1)[0];
-            if (max == this.#old_last_updated) return;
+        if (rowcount === this.#old_rowcount) {
+            let max = Math.max(...entities.concat(findExtraEntities(entities, config, hass)).map(a => a.last_updated));
+            if (max === this.#old_last_updated) return;
             this.#old_last_updated = max;
         }
         this.#old_rowcount = rowcount;
@@ -1651,7 +1743,6 @@ class FlexTableCard extends HTMLElement {
 }
 
 customElements.define('flex-table-card', FlexTableCard);
-
 
 window.customCards = window.customCards || [];
 window.customCards.push({
